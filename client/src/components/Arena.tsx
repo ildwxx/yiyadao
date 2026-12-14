@@ -34,7 +34,7 @@ import {
   LISTENING,
   SPEED,
   checkSpeed,
-  pickByDanger,
+  pickByTier,
   shuffle,
   type AnyQ,
 } from "../data/questions";
@@ -178,7 +178,7 @@ export function Arena({ state }: { state: GameState }) {
                 ? 1
                 : 0;
       const pool = args.mode === "listening" ? LISTENING : args.mode === "speed" ? SPEED : DIALOGUE;
-      const queue = pickByDanger<AnyQ>(pool, tier, 8);
+      const queue = pickByTier<AnyQ>(pool, tier, 8);
       const playerMaxHp = effectiveStats(lead).hp;
       const enemyMaxHp = data.opponent.effStats.hp;
       learnedRef.current = [];

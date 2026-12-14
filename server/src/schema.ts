@@ -20,6 +20,13 @@ export const playerState = sqliteTable("player_state", {
   pitySpecies: integer("pity_species").notNull().default(0),
   pityAlt: integer("pity_alt").notNull().default(0),
   pityShiny: integer("pity_shiny").notNull().default(0),
+  // Battle record. battles_won counts FRONTIER wins only (wins in the
+  // highest unlocked zone) — one of the progress paths that unlock
+  // higher zones (collection and vocabulary are the others). Crushing
+  // low zones never counts, so old ground cannot farm new content open.
+  // Zones are picked by the player, never auto-raised.
+  battlesWon: integer("battles_won").notNull().default(0),
+  battlesPlayed: integer("battles_played").notNull().default(0),
   lastDaily: text("last_daily"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()

@@ -50,6 +50,13 @@
       "when": 1796977334422,
       "tag": "0007_arena_players_battles",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797216170001,
+      "tag": "0008_battle_record_for_zone_unlocks",
+      "breakpoints": true
     }
   ]
 }

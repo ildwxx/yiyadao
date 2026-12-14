@@ -228,15 +228,56 @@ export function questionLevel(q: AnyQ): number {
   return Math.max(1, Math.min(3, score / divisor));
 }
 
-// Picks n questions biased toward the danger tier's target level
+// Picks n questions biased toward the chosen zone tier's target level
 // (tier 0 -> easy, tier 4 -> hardest), ordered as a ramp from warm-up
 // to hardest within the battle.
-export function pickByDanger<T extends AnyQ>(pool: T[], tier: number, n = 10): T[] {
+export function pickByTier<T extends AnyQ>(pool: T[], tier: number, n = 10): T[] {
   const target = 1 + tier * 0.5;
   const scored = shuffle(pool).map((q) => ({
     q,
     key: Math.abs(questionLevel(q) - target) + Math.random() * 0.9,
   }));
+  scored.sort((a, b) => a.key - b.key);
+  const picked = scored.slice(0, n).map((s) => s.q);
+  picked.sort((a, b) => questionLevel(a) - questionLevel(b));
+  return picked;
+}
+
+// The English words a question puts in front of the player (sentence,
+// correct answer, NPC line) — used to tell whether the lead pet has
+// seen this material before.
+export function questionWords(q: AnyQ): Set<string> {
+  let text = "";
+  if (q.mode === "listening") text = q.sentence.replace("___", q.options[q.answer] ?? "");
+  else if (q.mode === "speed") text = q.answers[0] ?? "";
+  else text = `${q.npc} ${q.options[q.answer] ?? ""}`;
+  return new Set(text.toLowerCase().match(/[a-z]+(?:'[a-z]+)?/g) ?? []);
+}
+
+// Crush-mode picking: back on old ground, the questions are mostly ones
+// built from words the pet already knows — stale words first (a victory
+// lap that quietly reviews them back to fluent), then familiar material,
+// then the easiest of the rest. The posture is a returning champion,
+// not a make-up exam.
+export function pickFamiliar<T extends AnyQ>(
+  pool: T[],
+  knownWords: Set<string>,
+  staleWords: Set<string>,
+  n = 10,
+): T[] {
+  const scored = shuffle(pool).map((q) => {
+    const words = questionWords(q);
+    let staleHits = 0;
+    let knownHits = 0;
+    for (const w of words) {
+      if (staleWords.has(w)) staleHits++;
+      else if (knownWords.has(w)) knownHits++;
+    }
+    const familiarRatio = words.size > 0 ? (staleHits + knownHits) / words.size : 0;
+    // Lower key = picked first: stale review, then familiarity, then easy.
+    const key = -staleHits * 3 - familiarRatio * 2 + questionLevel(q) * 0.4 + Math.random() * 0.5;
+    return { q, key };
+  });
   scored.sort((a, b) => a.key - b.key);
   const picked = scored.slice(0, n).map((s) => s.q);
   picked.sort((a, b) => questionLevel(a) - questionLevel(b));

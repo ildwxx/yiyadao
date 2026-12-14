@@ -679,33 +679,88 @@ export function captureRate(opts: {
   return Math.max(5, Math.min(95, Math.round(rate)));
 }
 
-// ================= adaptive danger =================
-// The stronger the lead pet (level, stats, vocabulary), the higher the
-// danger tier: wild enemies are stronger and rarer, questions get
-// harder (faster listening, shorter speed timers, no scene hints at the
-// top), and rewards grow. Getting stronger unlocks harder content
-// instead of making the same content trivial. Mirrors the server.
-export interface DangerTier {
+// ================= zones: pick your difficulty =================
+// Danger zones D->S are chosen by the player, never forced upward by a
+// stronger pet. Getting stronger buys choice: stay low and crush old
+// ground (huge damage, trembling enemies, familiar-word questions), or
+// climb for rarer pets and better rewards. New zones unlock behind
+// progress (collection / vocabulary / wins), so farming a low zone is
+// fun and feeds basic materials but never reveals new content.
+// Mirrors the server.
+export interface Zone {
   tier: number; // 0..4
   rank: string;
   name: string;
-  power: number;
+  desc: string; // what this place feels like
+  questionDesc: string; // question difficulty in plain words
   rewardMult: number;
   playbackRate: number; // listening/dialogue audio speed
-  speedCut: number; // seconds removed from speed-mode timers
-  enemyLevelBonus: number;
+  speedSecs: number; // typing time per speed question (kid-paced, >= 60)
+  hideScene: boolean; // dialogue scene hints off
+  enemyLevel: [number, number];
+  poolDesc: string; // which wild pets live here
+  altChance: number; // 异色 chance
+  shinyChance: number; // 闪光 chance
+  // Unlock: reaching ANY one of these progress marks opens the zone.
+  unlock: { species: number; vocab: number; wins: number } | null; // null = always open
 }
 
-const DANGER_NAMES: [string, string][] = [
-  ["D", "平静草原"],
-  ["C", "微风丘陵"],
-  ["B", "危险丛林"],
-  ["A", "高危峡谷"],
-  ["S", "传说之巅"],
+export const ZONES: Zone[] = [
+  {
+    tier: 0, rank: "D", name: "平静草原",
+    desc: "新手乐园，野生宠物大多是普通种，适合练手和回旧区碾压。",
+    questionDesc: "题目最简单：短句、常用词，听力原速，抢答 90 秒",
+    rewardMult: 0.8, playbackRate: 1, speedSecs: 90, hideScene: false,
+    enemyLevel: [1, 2], poolDesc: "普通种为主，偶尔有稀有种",
+    altChance: 0.04, shinyChance: 0.005, unlock: null,
+  },
+  {
+    tier: 1, rank: "C", name: "微风丘陵",
+    desc: "风里开始有稀有种的影子，题目也稍微绕一点。",
+    questionDesc: "题目偏简单：听力语速 ×1.07，抢答 85 秒",
+    rewardMult: 1, playbackRate: 1.07, speedSecs: 85, hideScene: false,
+    enemyLevel: [3, 4], poolDesc: "普通 + 稀有，史诗种极少出现",
+    altChance: 0.08, shinyChance: 0.01,
+    unlock: { species: 2, vocab: 10, wins: 2 },
+  },
+  {
+    tier: 2, rank: "B", name: "危险丛林",
+    desc: "史诗种的地盘。句子变长，连读更狠，奖励也明显变好。",
+    questionDesc: "题目中等：长句增多，听力语速 ×1.14，抢答 80 秒",
+    rewardMult: 1.3, playbackRate: 1.14, speedSecs: 80, hideScene: false,
+    enemyLevel: [5, 7], poolDesc: "稀有 + 史诗，传说种开始露面",
+    altChance: 0.12, shinyChance: 0.02,
+    unlock: { species: 5, vocab: 30, wins: 8 },
+  },
+  {
+    tier: 3, rank: "A", name: "高危峡谷",
+    desc: "传说种出没的峡谷。对话没有场景提示，全靠英文判断。",
+    questionDesc: "题目偏难：听力语速 ×1.21，抢答 75 秒，对话场景提示关闭",
+    rewardMult: 1.6, playbackRate: 1.21, speedSecs: 75, hideScene: true,
+    enemyLevel: [7, 9], poolDesc: "史诗 + 传说，异色明显变多",
+    altChance: 0.16, shinyChance: 0.03,
+    unlock: { species: 8, vocab: 60, wins: 18 },
+  },
+  {
+    tier: 4, rank: "S", name: "传说之巅",
+    desc: "岛的最高处。最难的题、最稀有的宠物、最高的闪光率。",
+    questionDesc: "题目最难：长难句，听力语速 ×1.28，抢答 70 秒，无场景提示",
+    rewardMult: 2, playbackRate: 1.28, speedSecs: 70, hideScene: true,
+    enemyLevel: [9, 12], poolDesc: "传说种主场，闪光率最高",
+    altChance: 0.2, shinyChance: 0.045,
+    unlock: { species: 12, vocab: 100, wins: 35 },
+  },
 ];
-const DANGER_THRESHOLDS = [80, 120, 170, 230];
 
-export function dangerPower(pet: OwnedPet): number {
+export function zoneInfo(tier: number): Zone {
+  return ZONES[Math.max(0, Math.min(4, tier))] ?? ZONES[0]!;
+}
+
+// Lead pet strength, used only to judge crush / challenge against the
+// zone the player picked — it never raises the zone by itself.
+const POWER_THRESHOLDS = [80, 120, 170, 230];
+
+export function petPower(pet: OwnedPet): number {
   const eff = effectiveStats(pet);
   return Math.round(
     (pet.level - 1) * 6 +
@@ -719,21 +774,55 @@ export function dangerPower(pet: OwnedPet): number {
   );
 }
 
-export function computeDanger(pet: OwnedPet): DangerTier {
-  const power = dangerPower(pet);
+// Which zone this pet's strength "belongs" to (0..4). Picking below it
+// is a crush; picking above it is an over-level challenge.
+export function powerTier(pet: OwnedPet): number {
+  const power = petPower(pet);
   let tier = 0;
-  for (const t of DANGER_THRESHOLDS) if (power >= t) tier++;
-  const [rank, name] = DANGER_NAMES[tier] ?? DANGER_NAMES[0]!;
-  return {
-    tier,
-    rank,
-    name,
-    power,
-    rewardMult: 1 + tier * 0.25,
-    playbackRate: 1 + tier * 0.07,
-    speedCut: tier * 2.5,
-    enemyLevelBonus: tier * 2,
-  };
+  for (const t of POWER_THRESHOLDS) if (power >= t) tier++;
+  return tier;
+}
+
+export interface Crush {
+  gap: number; // powerTier - zoneTier; >0 crush, <0 over-level challenge
+  damageMult: number; // correct-answer damage multiplier while crushing
+  takenMult: number; // enemy counterattack multiplier while crushing
+  label: string | null; // 碾压状态文案，null = 势均力敌
+}
+
+export function crushState(pet: OwnedPet, zoneTier: number): Crush {
+  const gap = powerTier(pet) - zoneTier;
+  if (gap >= 3) return { gap, damageMult: 5, takenMult: 0.25, label: "王者碾压" };
+  if (gap === 2) return { gap, damageMult: 3, takenMult: 0.35, label: "强势碾压" };
+  if (gap === 1) return { gap, damageMult: 1.8, takenMult: 0.55, label: "占优碾压" };
+  return { gap, damageMult: 1, takenMult: 1, label: null };
+}
+
+// Progress that unlocks new zones. Derived from real game state.
+export interface Progress {
+  speciesCollected: number; // distinct species in the 图鉴
+  bestVocab: number; // largest vocabulary of any owned pet
+  battlesWon: number;
+}
+
+export function zoneUnlocked(zone: Zone, p: Progress): boolean {
+  if (!zone.unlock) return true;
+  return (
+    p.speciesCollected >= zone.unlock.species ||
+    p.bestVocab >= zone.unlock.vocab ||
+    p.battlesWon >= zone.unlock.wins
+  );
+}
+
+export function highestUnlockedTier(p: Progress): number {
+  let tier = 0;
+  for (const z of ZONES) if (zoneUnlocked(z, p)) tier = z.tier;
+  return tier;
+}
+
+// The next locked zone and how close each unlock path is.
+export function nextUnlock(p: Progress): Zone | null {
+  return ZONES.find((z) => !zoneUnlocked(z, p)) ?? null;
 }
 
 // Kid-paced answering: speed questions allow 60-90 seconds, so the
@@ -743,9 +832,19 @@ export function formatCountdown(seconds: number): string {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
 
-export function dangerTierInfo(tier: number): { rank: string; name: string } {
-  const [rank, name] = DANGER_NAMES[Math.max(0, Math.min(4, tier))] ?? DANGER_NAMES[0]!;
-  return { rank, name };
+// Wild pets know when they are outclassed. Lines shown while the lead
+// pet is crushing their zone — the enemy trembles, the pet struts.
+export const ENEMY_COWARD_LINES: string[] = [
+  "大、大哥饶命……我就是路过的……",
+  "你、你怎么又回来了？！这片草原不是你的了！",
+  "咿、咿呀……（腿在抖）",
+  "别打脸！我自己晕过去还不行吗……",
+  "这气势……是传说中的那位吗？！",
+  "我投降！球呢？直接扔球吧！",
+];
+
+export function pickCowardLine(seed: number): string {
+  return ENEMY_COWARD_LINES[Math.abs(seed) % ENEMY_COWARD_LINES.length] ?? ENEMY_COWARD_LINES[0]!;
 }
 
 // Arena rank （段位） from rating points.

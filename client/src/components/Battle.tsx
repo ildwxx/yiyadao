@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
 BookOpenCheck,
+Crown,
 Ear,
 Flag,
 Hourglass,
 Lightbulb,
+Lock,
 MessagesSquare,
 Play,
 Shield,
@@ -18,10 +20,17 @@ Zap,
 } from "lucide-react";
 import { api, type ApiResponse } from "../api";
 import {
-computeDanger,
-dangerTierInfo,
+ZONES,
+crushState,
 formatCountdown,
 fluentWords,
+highestUnlockedTier,
+nextUnlock,
+petPower,
+pickCowardLine,
+powerTier,
+zoneInfo,
+zoneUnlocked,
 PERSONALITY_BY_ID,
 RARITY_COLOR,
 RARITY_LABEL,
@@ -34,8 +43,10 @@ petAttack,
 petName,
 skillTier,
 snackReaction,
+type Crush,
 type Mode,
 type OwnedPet,
+type Progress,
 type Rarity,
 } from "../data/game";
 import {
@@ -43,7 +54,8 @@ DIALOGUE,
 LISTENING,
 SPEED,
 checkSpeed,
-pickByDanger,
+pickByTier,
+pickFamiliar,
 shuffle,
 type AnyQ,
 type DialogueQ,
@@ -57,19 +69,17 @@ import { SpeechBubble } from "./SpeechBubble";
 import { SPEECH_STAGES, extractWords, isSuppressed, pickLine, speechStage } from "../data/speech";
 
 type GameState = ApiResponse<typeof api, "getState">;
-type Difficulty = "easy" | "normal" | "hard";
 
-const DIFFS: Record<Difficulty, { label: string; enemyHp: number; enemyAtk: number; level: [number, number]; speedSecs: number }> = {
-  // Typing time per speed question: a full minute to a minute and a
-  // half, since young players type slowly. Danger tier trims a little
-  // (see below) but never below 60 seconds.
-  // enemyHp is the review-mode foe's HP, tuned so ~5-7 solid answers KO
-  // it (a review queue can be shorter than 10). Wild foes get their HP
-  // from the server's encounter roll, scaled the same way.
-  easy: { label: "简单", enemyHp: 45, enemyAtk: 10, level: [1, 2], speedSecs: 90 },
-  normal: { label: "普通", enemyHp: 60, enemyAtk: 14, level: [3, 4], speedSecs: 80 },
-  hard: { label: "困难", enemyHp: 80, enemyAtk: 18, level: [5, 6], speedSecs: 70 },
-};
+// Review-mode foe strength by chosen zone (wild foes are rolled
+// server-side). HP tuned so ~5-7 solid answers KO it at a fair zone;
+// crushing a low zone ends it in a hit or two.
+const REVIEW_FOE = [
+  { hp: 40, atk: 9 },
+  { hp: 55, atk: 12 },
+  { hp: 70, atk: 15 },
+  { hp: 85, atk: 18 },
+  { hp: 100, atk: 21 },
+];
 
 const MODE_INFO: Record<Exclude<Mode, "review">, { label: string; desc: string; icon: typeof Ear }> = {
   listening: { label: "听力解码战", desc: "听真人语速的连读句子，选对意思、补上被吞掉的词", icon: Ear },
@@ -86,7 +96,7 @@ interface Enemy {
   variant: number;
   rarity: Rarity;
   encounterId: number | null; // null in review mode (no capture)
-  dangerTier: number; // adaptive danger tier this battle was rolled at
+  zoneTier: number; // zone the player chose for this battle
 }
 
 interface Feedback {
@@ -98,6 +108,8 @@ interface Feedback {
   title: string;
   quality: number | null; // answer-quality multiplier applied to attack
   hintCost: boolean; // a hint skill was used: this question teaches the pet nothing
+  crushMult: number; // >1 while crushing old ground
+  oneShot: boolean; // a single correct answer emptied the enemy's bar
 }
 
 export function Battle({
@@ -114,7 +126,9 @@ export function Battle({
 
   const [phase, setPhase] = useState<"setup" | "fight" | "capture" | "result">("setup");
   const [mode, setMode] = useState<Mode>("listening");
-  const [difficulty, setDifficulty] = useState<Difficulty>("normal");
+  // Zone picked by the player (null = not picked yet, use the
+  // recommended frontier zone). Never auto-raised by pet strength.
+  const [zonePick, setZonePick] = useState<number | null>(null);
 
   // ---- fight state ----
   const [queue, setQueue] = useState<AnyQ[]>([]);
@@ -136,7 +150,7 @@ export function Battle({
   const [input, setInput] = useState("");
   const [timeLeft, setTimeLeft] = useState(0);
   const [timeMax, setTimeMax] = useState(1);
-  const [hitFx, setHitFx] = useState<{ side: "enemy" | "player"; amount: number; crit: boolean; key: number } | null>(null);
+  const [hitFx, setHitFx] = useState<{ side: "enemy" | "player"; amount: number; crit: boolean; crush: boolean; key: number } | null>(null);
   const [starting, setStarting] = useState(false);
   const [setupError, setSetupError] = useState("");
   // ---- capture state ----
@@ -149,7 +163,8 @@ export function Battle({
   const [correctCount, setCorrectCount] = useState(0);
   const [pendingEnd, setPendingEnd] = useState<boolean | null>(null);
   const [skillUsed, setSkillUsed] = useState(false); // hint used on current question
-  const [battleTier, setBattleTier] = useState(0); // frozen danger tier for this fight
+  const [battleTier, setBattleTier] = useState(0); // frozen zone tier for this fight
+  const [battleCrush, setBattleCrush] = useState<Crush>({ gap: 0, damageMult: 1, takenMult: 1, label: null });
   const [compareOutcome, setCompareOutcome] = useState<CompareOutcome | null>(null);
 
   const wrongRef = useRef<{ id: string; mode: string }[]>([]);
@@ -172,7 +187,23 @@ export function Battle({
   const skillKind = leadSpecies?.skill.kind;
   const vocab = new Set([...(lead ? fluentWords(lead) : []), ...sessionWords]);
   const leadSuppressed = lead ? isSuppressed(lead.wornStage, lead.words.length) : false;
-  const danger = lead ? computeDanger(lead) : null;
+  // Zone unlock progress from real game state.
+  const progress: Progress = {
+    speciesCollected: new Set(state.collection.map((c) => c.speciesId)).size,
+    bestVocab: Math.max(0, ...state.pets.map((p) => p.words.length)),
+    battlesWon: state.player.battlesWon,
+  };
+  const highestUnlocked = highestUnlockedTier(progress);
+  const leadPowerTier = lead ? powerTier(lead) : 0;
+  // Recommended starting zone: the frontier, unless the lead pet is
+  // much weaker than it — then its own level. The player can always
+  // pick lower (crush) or any unlocked zone instead.
+  const recommendedZone = Math.min(highestUnlocked, Math.max(leadPowerTier, 0));
+  const selectedZone = zonePick ?? recommendedZone;
+  const zone = zoneInfo(selectedZone);
+  const selectedUnlocked = zoneUnlocked(zone, progress);
+  const selectedCrush = lead ? crushState(lead, selectedZone) : null;
+  const upcoming = nextUnlock(progress);
 
   const finish = useMutation({
     mutationFn: (args: Parameters<typeof api.finishBattle>[0]) => api.finishBattle(args),
@@ -212,11 +243,17 @@ export function Battle({
 
   const wrongPool = state.wrong;
 
-  function pickQuestions(m: Mode): AnyQ[] {
-    const dangerTierNum = danger?.tier ?? 0;
-    if (m === "listening") return pickByDanger(LISTENING, dangerTierNum);
-    if (m === "speed") return pickByDanger(SPEED, dangerTierNum);
-    if (m === "dialogue") return pickByDanger(DIALOGUE, dangerTierNum);
+  function pickQuestions(m: Mode, zoneTierNum: number, crush: Crush): AnyQ[] {
+    // Crushing old ground: questions built from words the pet already
+    // knows (stale ones first) — a victory lap that quietly reviews.
+    // Otherwise the chosen zone sets the question difficulty.
+    const pick = <T extends AnyQ>(pool: T[]): AnyQ[] =>
+      crush.gap >= 1 && lead
+        ? pickFamiliar(pool, new Set(lead.words), new Set(lead.staleWords))
+        : pickByTier(pool, zoneTierNum);
+    if (m === "listening") return pick(LISTENING);
+    if (m === "speed") return pick(SPEED);
+    if (m === "dialogue") return pick(DIALOGUE);
     const ids = shuffle(wrongPool.map((w) => w.questionId));
     const qs = ids
       .map((id) => [...LISTENING, ...SPEED, ...DIALOGUE].find((x) => x.id === id))
@@ -226,28 +263,30 @@ export function Battle({
   }
 
   async function startBattle() {
-    if (!lead || starting) return;
-    const qs = pickQuestions(mode);
+    if (!lead || starting || !selectedUnlocked) return;
+    const crush = crushState(lead, selectedZone);
+    const qs = pickQuestions(mode, selectedZone, crush);
     if (qs.length === 0) return;
-    const d = DIFFS[difficulty];
-    const dangerTierNum = danger?.tier ?? 0;
-    setBattleTier(dangerTierNum);
+    setBattleTier(selectedZone);
+    setBattleCrush(crush);
     let foe: Enemy;
     if (mode === "review") {
       const sp = SPECIES[Math.floor(Math.random() * SPECIES.length)] ?? SPECIES[0];
       if (!sp) return;
+      const rf = REVIEW_FOE[selectedZone] ?? REVIEW_FOE[0]!;
       const lvl =
-        d.level[0] + Math.floor(Math.random() * (d.level[1] - d.level[0] + 1)) + dangerTierNum * 2;
+        zone.enemyLevel[0] +
+        Math.floor(Math.random() * (zone.enemyLevel[1] - zone.enemyLevel[0] + 1));
       foe = {
         speciesId: sp.id,
         level: lvl,
-        maxHp: Math.round(d.enemyHp * (1 + dangerTierNum * 0.1)),
-        atk: Math.round(d.enemyAtk * (1 + dangerTierNum * 0.07)),
-        def: 5 + dangerTierNum,
+        maxHp: rf.hp,
+        atk: rf.atk,
+        def: 4 + selectedZone,
         variant: 0,
         rarity: sp.rarity,
         encounterId: null,
-        dangerTier: dangerTierNum,
+        zoneTier: selectedZone,
       };
     } else {
       // The wild pet is rolled server-side so a capture later creates
@@ -255,7 +294,7 @@ export function Battle({
       setStarting(true);
       setSetupError("");
       try {
-        const enc = await api.startEncounter({ difficulty, leadPetId: lead.id });
+        const enc = await api.startEncounter({ zoneTier: selectedZone, leadPetId: lead.id });
         foe = {
           speciesId: enc.speciesId,
           level: enc.level,
@@ -265,9 +304,9 @@ export function Battle({
           variant: enc.variant,
           rarity: enc.rarity,
           encounterId: enc.encounterId,
-          dangerTier: enc.dangerTier,
+          zoneTier: enc.zoneTier,
         };
-        setBattleTier(enc.dangerTier);
+        setBattleTier(enc.zoneTier);
       } catch (e) {
         setSetupError(e instanceof Error ? e.message : "没找到野生宠物，再试一次");
         setStarting(false);
@@ -322,7 +361,7 @@ export function Battle({
   useEffect(() => {
     if (phase === "fight" && q?.mode === "speed" && qPhase === "ask") {
       const spdBonus = lead ? Math.floor(effectiveStats(lead).spd / 10) : 0;
-      const base = Math.max(60, DIFFS[difficulty].speedSecs - battleTier * 2.5 + spdBonus);
+      const base = Math.max(60, zoneInfo(battleTier).speedSecs + spdBonus);
       setTimeLeft(base);
       setTimeMax(base);
     }
@@ -336,7 +375,7 @@ export function Battle({
     if (!audioRef.current) audioRef.current = new Audio();
     const a = audioRef.current;
     if (a.src !== new URL(src, document.baseURI).href) a.src = src;
-    a.playbackRate = (slowArmed ? 0.75 : 1) * (1 + battleTier * 0.07);
+    a.playbackRate = (slowArmed ? 0.75 : 1) * zoneInfo(battleTier).playbackRate;
     a.currentTime = 0;
     void a.play().catch(() => {});
     if (slowArmed) {
@@ -358,7 +397,6 @@ export function Battle({
     setPhase("result");
     finish.mutate({
       mode,
-      difficulty,
       won,
       correctCount: finalCorrect,
       wrong: wrongRef.current,
@@ -367,7 +405,7 @@ export function Battle({
       learnedPhrases: learnedRef.current,
       exposedPhrases: exposedRef.current,
       enemySpeciesId: enemy?.speciesId,
-      dangerTier: battleTier,
+      zoneTier: battleTier,
     });
   }
 
@@ -478,13 +516,22 @@ export function Battle({
     }
     if (correct) {
       const eff = effectiveStats(lead);
-      const critChance = Math.min(0.2, eff.spd * 0.006 + (lead.affection >= 50 ? 0.05 : 0));
+      // Crushing old ground: the same correct answer lands like a
+      // landslide — damage multiplied, crits likelier, and a deep
+      // crush can end the fight in one blow. Wrong answers still deal
+      // zero: the show is earned by answering, not by stats alone.
+      const crushing = battleCrush.gap >= 1;
+      const critChance = Math.min(
+        crushing ? 0.45 : 0.2,
+        eff.spd * 0.006 + (lead.affection >= 50 ? 0.05 : 0) + (crushing ? 0.08 + battleCrush.gap * 0.05 : 0),
+      );
       const crit = Math.random() < critChance;
-      const raw = petAttack(lead) * quality * (crit ? 1.6 : 1);
+      const raw = petAttack(lead) * quality * (crit ? 1.6 : 1) * battleCrush.damageMult;
       const dmg = Math.max(1, Math.round(raw * (100 / (100 + enemy.def * 3))));
+      const oneShot = crushing && dmg >= enemy.maxHp;
       const nh = Math.max(0, enemyHp - dmg);
       setEnemyHp(nh);
-      setHitFx({ side: "enemy", amount: dmg, crit, key: Date.now() });
+      setHitFx({ side: "enemy", amount: dmg, crit, crush: crushing, key: Date.now() });
       const nc = correctCount + 1;
       setCorrectCount(nc);
       // Hint-skill questions teach the pet nothing and don't count as
@@ -506,13 +553,21 @@ export function Battle({
         crit,
         quality,
         hintCost: skillUsed || viaReveal,
-        title: crit
-          ? "暴击！这一招打得它眼冒金星！"
-          : quality >= 1.25
-            ? "快而准，出招凌厉！"
-            : quality >= 0.9
-              ? "答对了，出招成功！"
-              : "答对了，但这一招软绵绵的",
+        crushMult: battleCrush.damageMult,
+        oneShot,
+        title: oneShot
+          ? "一招秒杀！王者归来，它连站稳的机会都没有！"
+          : crushing
+            ? crit
+              ? "碾压暴击！它被打得怀疑人生！"
+              : "碾压！这一招它根本接不住！"
+            : crit
+              ? "暴击！这一招打得它眼冒金星！"
+              : quality >= 1.25
+                ? "快而准，出招凌厉！"
+                : quality >= 0.9
+                  ? "答对了，出招成功！"
+                  : "答对了，但这一招软绵绵的",
       });
       setQPhase("feedback");
       afterFeedback(nh, playerHp, nc);
@@ -521,16 +576,22 @@ export function Battle({
       const rescued = skillKind === "rescue" && charges > 0;
       if (rescued) setCharges((c) => c - 1);
       const leadDef = effectiveStats(lead).def;
+      // A trembling, outclassed enemy barely dares to counterattack.
       const taken = rescued
         ? 0
         : Math.max(
             1,
-            Math.round(enemy.atk * (0.85 + Math.random() * 0.3) * (100 / (100 + leadDef * 4))),
+            Math.round(
+              enemy.atk *
+                (0.85 + Math.random() * 0.3) *
+                (100 / (100 + leadDef * 4)) *
+                battleCrush.takenMult,
+            ),
           );
       const nh = Math.max(0, playerHp - taken);
       if (!rescued) {
         setPlayerHp(nh);
-        setHitFx({ side: "player", amount: taken, crit: false, key: Date.now() });
+        setHitFx({ side: "player", amount: taken, crit: false, crush: false, key: Date.now() });
       }
       setFeedback({
         correct: false,
@@ -540,9 +601,13 @@ export function Battle({
         crit: false,
         quality: null,
         hintCost: skillUsed || rescued,
+        crushMult: battleCrush.damageMult,
+        oneShot: false,
         title: rescued
           ? "答错了不出招，但逆鳞替你挡下了反击！"
-          : "答错了不出招（0 伤害），对方反击！",
+          : battleCrush.gap >= 1
+            ? "答错了不出招（0 伤害）——但它吓得反击都软绵绵的"
+            : "答错了不出招（0 伤害），对方反击！",
       });
       setQPhase("feedback");
       afterFeedback(enemyHp, nh, correctCount);
@@ -693,24 +758,56 @@ export function Battle({
           </button>
         </section>
 
-        <section aria-label="选择难度" className="flex items-center gap-2">
-          <span className="text-sm font-semibold text-[var(--dim)]">难度</span>
-          {(Object.keys(DIFFS) as Difficulty[]).map((d) => (
-            <button
-              key={d}
-              type="button"
-              onClick={() => setDifficulty(d)}
-              aria-pressed={difficulty === d}
-              className={`flex-1 rounded-xl px-3 py-2 font-semibold ${
-                difficulty === d
-                  ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                  : "bg-[var(--surface)] text-[var(--dim)]"
-              }`}
-            >
-              {DIFFS[d].label}
-              <span className="block text-xs font-normal opacity-80">抢答 {DIFFS[d].speedSecs} 秒</span>
-            </button>
-          ))}
+        <section aria-label="选择区域" className="rounded-2xl bg-[var(--surface)] p-3">
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <span className="font-bold">去哪个区域？</span>
+            <span className="text-xs text-[var(--dim)]">
+              难度自己选——变强不会把题目推难，只会给你更多选择
+            </span>
+          </div>
+          <div className="mt-2 grid grid-cols-5 gap-1.5" role="group" aria-label="危险等级 D 到 S">
+            {ZONES.map((z) => {
+              const unlocked = zoneUnlocked(z, progress);
+              const active = selectedZone === z.tier;
+              const crushHere = lead ? crushState(lead, z.tier).gap >= 1 : false;
+              return (
+                <button
+                  key={z.tier}
+                  type="button"
+                  onClick={() => setZonePick(z.tier)}
+                  aria-pressed={active}
+                  aria-label={`${z.rank} 级 ${z.name}${unlocked ? "" : "（未解锁）"}${crushHere && unlocked ? "（可碾压）" : ""}`}
+                  className={`relative rounded-xl border-2 px-1 py-2 text-center transition-colors ${
+                    active
+                      ? "border-[var(--accent)] bg-[var(--accent)]/12"
+                      : "border-[var(--border)] bg-[var(--panel)]"
+                  } ${unlocked ? "" : "opacity-55"}`}
+                >
+                  <span className="font-display block text-xl leading-none font-bold">
+                    {z.rank}
+                  </span>
+                  <span className="mt-1 block text-[11px] leading-tight font-semibold">
+                    {z.name}
+                  </span>
+                  <span className="mt-0.5 flex h-4 items-center justify-center" aria-hidden>
+                    {!unlocked ? (
+                      <Lock size={13} className="text-[var(--dim)]" />
+                    ) : crushHere ? (
+                      <Crown size={14} className="text-[var(--amber)]" />
+                    ) : z.tier === highestUnlocked ? (
+                      <span className="rounded-full bg-[var(--coral)]/15 px-1 text-[10px] font-bold text-[var(--coral)]">
+                        前线
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <p className="mt-1.5 text-xs text-[var(--dim)]">
+            <Crown size={12} className="mr-0.5 inline text-[var(--amber)]" aria-hidden />
+            = 出战宠物能碾压的旧区；「前线」= 当前最高已解锁区域，在那里获胜计入下一区解锁进度
+          </p>
         </section>
 
         {lead && leadSpecies ? (
@@ -739,7 +836,10 @@ export function Battle({
             </div>
             <div className="mt-3">
               <SpeechBubble
-                line={pickLine("cheer", lead.id + new Date().getDate())}
+                line={pickLine(
+                  selectedCrush && selectedCrush.gap >= 1 && selectedUnlocked ? "crushCheer" : "cheer",
+                  lead.id + new Date().getDate(),
+                )}
                 vocab={vocab}
                 speciesId={lead.speciesId}
                 variant={lead.variant}
@@ -768,51 +868,99 @@ export function Battle({
           </p>
         )}
 
-        {lead && danger && (
-          <section aria-label="危险档位" className="rounded-2xl bg-[var(--surface)] p-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-display rounded-lg bg-[var(--coral)]/15 px-2 py-0.5 text-lg font-bold text-[var(--coral)]">
-                {danger.rank} 级 · {danger.name}
+        <section aria-label="区域详情" className="rounded-2xl bg-[var(--surface)] p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-display rounded-lg bg-[var(--coral)]/15 px-2 py-0.5 text-lg font-bold text-[var(--coral)]">
+              {zone.rank} 级 · {zone.name}
+            </span>
+            {lead && (
+              <span className="text-sm font-semibold">
+                出战战力 {petPower(lead)}（约 {zoneInfo(leadPowerTier).rank} 级实力）
               </span>
-              <span className="text-sm font-semibold">危险度 {danger.power}</span>
-              <span className="text-xs text-[var(--dim)]">
-                由出战宠物的等级、五维和词汇量（{lead.words.length} 词）决定——它越强，敌人和题目越难，奖励也越好
+            )}
+            {!selectedUnlocked && (
+              <span className="flex items-center gap-1 rounded-full bg-[var(--panel)] px-2 py-0.5 text-xs font-bold text-[var(--dim)]">
+                <Lock size={12} aria-hidden /> 未解锁
               </span>
+            )}
+          </div>
+          <p className="mt-1 text-sm text-[var(--dim)]">{zone.desc}</p>
+          <ul className="mt-1.5 grid gap-0.5 text-sm text-[var(--dim)]">
+            <li>题目难度：{zone.questionDesc}</li>
+            <li>
+              野生宠物：{zone.poolDesc}（Lv.{zone.enemyLevel[0]}–{zone.enemyLevel[1]}），异色约{" "}
+              {Math.round(zone.altChance * 100)}%、闪光约 {(zone.shinyChance * 100).toFixed(1)}%
+            </li>
+            <li>
+              奖励预览：胜利星尘约{" "}
+              <b className="text-[var(--amber)]">
+                {Math.round(40 * zone.rewardMult)}–{Math.round(60 * zone.rewardMult)}
+              </b>{" "}
+              （×{zone.rewardMult.toFixed(2).replace(/0$/, "")}），宠物粮 {2 + Math.floor(selectedZone / 2)}，
+              蛋 / 球 / 零食掉落率随区域提升
+            </li>
+          </ul>
+
+          {lead && selectedUnlocked && selectedCrush && selectedCrush.gap >= 1 && (
+            <p className="anim-pop mt-2 flex items-start gap-2 rounded-xl bg-[var(--amber)]/18 p-2.5 text-sm font-semibold" role="status">
+              <Crown size={18} className="mt-0.5 shrink-0 text-[var(--amber)]" aria-hidden />
+              <span>
+                {selectedCrush.label}：{petName(lead)}的实力高出这个区域 {selectedCrush.gap} 级——
+                答对伤害 ×{selectedCrush.damageMult}，敌人会发抖认怂、反击软绵绵
+                {selectedCrush.gap >= 2 ? "，很可能一招秒杀" : ""}。
+                题目以它学过的旧词为主，顺便把生疏词复习回来。奖励是基础档，爽和刷材料选这里。
+              </span>
+            </p>
+          )}
+          {lead && selectedUnlocked && selectedCrush && selectedCrush.gap === 0 && (
+            <p className="mt-2 rounded-xl bg-[var(--panel)] p-2.5 text-sm font-semibold" role="status">
+              势均力敌：这是和{petName(lead)}实力相当的区域，认真答题才能赢
+              {selectedZone === highestUnlocked && upcoming
+                ? `——在这里获胜计入「${upcoming.rank} 级 · ${upcoming.name}」的解锁进度。`
+                : "。"}
+            </p>
+          )}
+          {lead && selectedUnlocked && selectedCrush && selectedCrush.gap < 0 && (
+            <p className="mt-2 rounded-xl bg-[var(--coral)]/12 p-2.5 text-sm font-semibold text-[var(--coral)]" role="status">
+              越级挑战：这个区域高出{petName(lead)}实力 {-selectedCrush.gap} 级，敌人等级和题目都更狠，
+              但奖励和稀有宠物也更好。打不过就先回低区练强再来——没人逼你现在打。
+            </p>
+          )}
+          {!selectedUnlocked && zone.unlock && (
+            <div className="mt-2 rounded-xl bg-[var(--panel)] p-2.5 text-sm">
+              <p className="font-bold">
+                解锁条件（任一达标即可）：图鉴 {zone.unlock.species} 种 / 任一宠物词汇{" "}
+                {zone.unlock.vocab} 词 / 前线胜场 {zone.unlock.wins}
+              </p>
+              <UnlockProgress progress={progress} target={zone.unlock} />
             </div>
-            <ul className="mt-1.5 grid gap-0.5 text-sm text-[var(--dim)]">
-              <li>
-                野生敌人等级 +{danger.enemyLevelBonus}，稀有 / 异色 / 闪光出现率提升
-                {danger.tier > 0 && `（闪光约 +${(danger.tier * 0.8).toFixed(1)}%）`}
-              </li>
-              <li>
-                题目更难：听力语速 ×{danger.playbackRate.toFixed(2)}
-                {danger.speedCut > 0 && `，抢答限时 −${danger.speedCut} 秒（保底 60 秒）`}
-                {danger.tier >= 3 && "，对话场景提示关闭"}
-              </li>
-              <li>
-                奖励预览：胜利星尘约{" "}
-                <b className="text-[var(--amber)]">
-                  {Math.round(
-                    (40 + (difficulty === "hard" ? 20 : difficulty === "normal" ? 8 : 0)) *
-                      danger.rewardMult,
-                  )}
-                  –
-                  {Math.round(
-                    (60 + (difficulty === "hard" ? 20 : difficulty === "normal" ? 8 : 0)) *
-                      danger.rewardMult,
-                  )}
-                </b>{" "}
-                （×{danger.rewardMult.toFixed(2)}），掉落率同步提升
-              </li>
-              {lead.staleWords.length > 0 && (
-                <li className="font-semibold text-[var(--amber)]">
-                  它有 {lead.staleWords.length} 个词生疏了（3 天没复现），说话会重新结巴——
-                  在战斗里答对含这些词的题（不用提示技能）就能恢复流利
-                </li>
-              )}
-            </ul>
-          </section>
-        )}
+          )}
+          {lead && lead.staleWords.length > 0 && (
+            <p className="mt-2 text-sm font-semibold text-[var(--amber)]">
+              {petName(lead)}有 {lead.staleWords.length} 个词生疏了（3 天没复现），说话会重新结巴——
+              在战斗里答对含这些词的题（不用提示技能）就能恢复流利，碾压旧区时题目会优先带出这些词。
+            </p>
+          )}
+        </section>
+
+        <section aria-label="下一解锁目标" className="rounded-2xl bg-[var(--surface)] p-3">
+          {upcoming && upcoming.unlock ? (
+            <>
+              <p className="text-sm">
+                <span className="font-bold">下一解锁：{upcoming.rank} 级 · {upcoming.name}</span>
+                <span className="text-[var(--dim)]">
+                  {" "}——{upcoming.poolDesc}，胜利星尘 ×{upcoming.rewardMult.toFixed(2).replace(/0$/, "")}。
+                  三条路任一达标就开：
+                </span>
+              </p>
+              <UnlockProgress progress={progress} target={upcoming.unlock} />
+            </>
+          ) : (
+            <p className="text-sm font-bold">
+              全部区域已解锁——S 级传说之巅等你去征服，低区随时回来碾压。
+            </p>
+          )}
+        </section>
 
         {mode !== "review" && (
           <p className="flex items-center gap-2 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-sm">
@@ -823,7 +971,7 @@ export function Battle({
               {state.player.balls === 0 && (
                 <span className="font-bold text-[var(--coral)]">，去补给站买几颗再来</span>
               )}
-              ）。难度越高，遇到的宠物越稀有，异色和闪光也可能出现。
+              ）。区域等级越高，遇到的宠物越稀有，异色和闪光概率也越高；低区只能刷到基础宠物和材料。
             </span>
           </p>
         )}
@@ -839,10 +987,25 @@ export function Battle({
         <button
           type="button"
           onClick={startBattle}
-          disabled={!lead || starting || (mode === "review" && wrongPool.length === 0)}
-          className="font-display flex items-center justify-center gap-2 rounded-2xl bg-[var(--accent)] py-3.5 text-xl font-bold text-[var(--on-accent)] disabled:opacity-40"
+          disabled={!lead || starting || !selectedUnlocked || (mode === "review" && wrongPool.length === 0)}
+          className={`font-display flex items-center justify-center gap-2 rounded-2xl py-3.5 text-xl font-bold disabled:opacity-40 ${
+            selectedCrush && selectedCrush.gap >= 1 && selectedUnlocked
+              ? "bg-[var(--amber)] text-[#3a2703]"
+              : "bg-[var(--accent)] text-[var(--on-accent)]"
+          }`}
         >
-          <Swords size={22} aria-hidden /> {starting ? "寻找野生宠物中…" : "开始战斗"}
+          {selectedCrush && selectedCrush.gap >= 1 && selectedUnlocked ? (
+            <Crown size={22} aria-hidden />
+          ) : (
+            <Swords size={22} aria-hidden />
+          )}{" "}
+          {starting
+            ? "寻找野生宠物中…"
+            : !selectedUnlocked
+              ? `${zone.rank} 级区域未解锁`
+              : selectedCrush && selectedCrush.gap >= 1
+                ? `王者归来，去${zone.name}碾压！`
+                : `去${zone.name}战斗`}
         </button>
       </div>
     );
@@ -1048,11 +1211,26 @@ export function Battle({
         {lead && (
           <PetImage speciesId={lead.speciesId} variant={lead.variant} size={110} bob={won} />
         )}
-        <h2 className="font-display text-3xl font-bold">{won ? "胜利！" : "败下阵来"}</h2>
+        <h2 className="font-display text-3xl font-bold">
+          {won ? (battleCrush.gap >= 1 ? "碾压胜利！" : "胜利！") : "败下阵来"}
+        </h2>
+        {finish.data?.unlockedZone != null && (
+          <p className="anim-pop flex items-center gap-2 rounded-2xl bg-[var(--amber)] px-4 py-2.5 font-display text-lg font-bold text-[#3a2703]" role="status">
+            <Sparkles size={20} aria-hidden />
+            新区域解锁：{zoneInfo(finish.data.unlockedZone).rank} 级 ·{" "}
+            {zoneInfo(finish.data.unlockedZone).name}！
+            <span className="text-sm font-semibold">
+              {zoneInfo(finish.data.unlockedZone).poolDesc}
+            </span>
+          </p>
+        )}
         {lead && (
           <div className="w-full max-w-sm text-left">
             <SpeechBubble
-              line={pickLine(won ? "victory" : "defeat", correctCount)}
+              line={pickLine(
+                won ? (battleCrush.gap >= 1 ? "crush" : "victory") : "defeat",
+                correctCount,
+              )}
               vocab={new Set([...vocab, ...(finish.data?.newWords ?? [])])}
               speciesId={lead.speciesId}
               variant={lead.variant}
@@ -1079,6 +1257,11 @@ export function Battle({
         {capturedPet && compareOutcome?.kind === "kept_right" && (
           <p className="anim-pop rounded-full bg-[var(--panel)] px-3 py-1.5 text-sm font-bold" role="status">
             对比后留下了已有的那只，新收服的放生换回 {compareOutcome.shardsGained} 块碎片
+          </p>
+        )}
+        {finish.data?.frontierWin && finish.data.unlockedZone == null && upcoming && (
+          <p className="anim-pop rounded-full bg-[var(--coral)]/15 px-3 py-1.5 text-sm font-bold text-[var(--coral)]" role="status">
+            前线胜场 +1（累计 {state.player.battlesWon}）——离「{upcoming.rank} 级 · {upcoming.name}」更近了
           </p>
         )}
         {finish.data && finish.data.revivedWords.length > 0 && (
@@ -1165,14 +1348,28 @@ export function Battle({
       <section aria-label="战斗场地" className="rounded-2xl bg-[var(--surface)] p-3">
         <div className="flex items-start justify-between gap-2">
           <div className="flex flex-col items-center gap-1">
-            <div className={hitFx?.side === "enemy" ? "anim-shake" : ""} key={hitFx?.side === "enemy" ? hitFx.key : "e"}>
+            <div
+              className={
+                hitFx?.side === "enemy"
+                  ? "anim-shake"
+                  : battleCrush.gap >= 1 && enemyHp > 0
+                    ? "anim-tremble"
+                    : ""
+              }
+              key={hitFx?.side === "enemy" ? hitFx.key : "e"}
+            >
               <PetImage speciesId={enemy.speciesId} variant={enemy.variant} size={92} />
             </div>
             <span className="flex flex-wrap items-center justify-center gap-1 text-sm font-bold">
               野生的{enemySpecies?.name} <span className="text-[var(--dim)]">Lv.{enemy.level}</span>
               <span className="rounded-full bg-[var(--coral)]/15 px-1.5 py-0.5 text-[10px] font-bold text-[var(--coral)]">
-                {dangerTierInfo(enemy.dangerTier).rank} 级危险区
+                {zoneInfo(enemy.zoneTier).rank} 级 · {zoneInfo(enemy.zoneTier).name}
               </span>
+              {battleCrush.gap >= 1 && (
+                <span className="flex items-center gap-0.5 rounded-full bg-[var(--amber)]/25 px-1.5 py-0.5 text-[10px] font-bold text-[var(--amber)]">
+                  <Crown size={11} aria-hidden /> {battleCrush.label} ×{battleCrush.damageMult}
+                </span>
+              )}
               {enemy.encounterId !== null && (
                 <span
                   className="rounded-full px-1.5 py-0.5 text-[10px] font-bold"
@@ -1184,6 +1381,11 @@ export function Battle({
               <VariantBadge variant={enemy.variant} />
             </span>
             <HpBar value={enemyHp} max={enemy.maxHp} color="var(--coral)" label={`敌方生命 ${enemyHp}/${enemy.maxHp}`} />
+            {battleCrush.gap >= 1 && enemyHp > 0 && (
+              <p className="max-w-36 text-center text-xs font-semibold text-[var(--dim)]" role="status">
+                「{pickCowardLine(enemy.encounterId ?? idx * 7 + correctCount)}」
+              </p>
+            )}
           </div>
           <span className="font-display pt-8 text-2xl font-bold text-[var(--dim)]">VS</span>
           <div className="flex flex-col items-center gap-1">
@@ -1200,11 +1402,17 @@ export function Battle({
           {hitFx && (
             <span
               key={hitFx.key}
-              className={`${hitFx.crit ? "anim-crit" : "anim-float-up"} font-display absolute -top-24 text-2xl font-bold ${
+              className={`${
+                hitFx.crush ? "anim-crush text-4xl" : hitFx.crit ? "anim-crit text-2xl" : "anim-float-up text-2xl"
+              } font-display absolute -top-24 font-bold ${
                 hitFx.side === "enemy" ? "left-6 text-[var(--amber)]" : "right-6 text-[var(--coral)]"
               }`}
             >
-              {hitFx.crit ? `暴击 -${hitFx.amount}` : `-${hitFx.amount}`}
+              {hitFx.crush
+                ? `碾压 -${hitFx.amount}!`
+                : hitFx.crit
+                  ? `暴击 -${hitFx.amount}`
+                  : `-${hitFx.amount}`}
             </span>
           )}
         </div>
@@ -1240,8 +1448,8 @@ export function Battle({
           freePlays={freePlays}
           slowArmed={slowArmed}
           onPlay={playAudio}
-          hideScene={battleTier >= 3}
-          playbackRate={1 + battleTier * 0.07}
+          hideScene={zoneInfo(battleTier).hideScene}
+          playbackRate={zoneInfo(battleTier).playbackRate}
         />
         {(glossShown || lettersShown) && (
           <div className="anim-pop mt-3 flex flex-col gap-1 rounded-xl bg-[var(--accent)]/12 p-3 text-sm" role="status">
@@ -1262,8 +1470,16 @@ export function Battle({
             <p className="font-bold">{feedback.title}</p>
             {feedback.correct && feedback.quality !== null && lead && (
               <p className="mt-0.5 text-sm text-[var(--dim)]">
-                答题质量 ×{feedback.quality.toFixed(2)}：攻击 {petAttack(lead)} 被放大为{" "}
-                {feedback.damage} 点伤害（答得越快越准，放大得越多）
+                答题质量 ×{feedback.quality.toFixed(2)}
+                {feedback.crushMult > 1 && (
+                  <>
+                    {" "}× 碾压 ×{feedback.crushMult}
+                  </>
+                )}
+                ：攻击 {petAttack(lead)} 被放大为 {feedback.damage} 点伤害
+                {feedback.crushMult > 1
+                  ? "（变强之后回旧区，就是这个排面）"
+                  : "（答得越快越准，放大得越多）"}
               </p>
             )}
             {feedback.hintCost && (
@@ -1274,7 +1490,14 @@ export function Battle({
             {lead && (
               <div className="mt-2">
                 <SpeechBubble
-                  line={pickLine(feedback.correct ? "praise" : "comfort", idx + (feedback.correct ? 0 : 1))}
+                  line={pickLine(
+                    feedback.correct
+                      ? battleCrush.gap >= 1
+                        ? "crush"
+                        : "praise"
+                      : "comfort",
+                    idx + (feedback.correct ? 0 : 1),
+                  )}
                   vocab={vocab}
                   speciesId={lead.speciesId}
                   variant={lead.variant}
@@ -1358,6 +1581,48 @@ export function Battle({
           </p>
         </section>
       )}
+    </div>
+  );
+}
+
+// Three unlock paths toward a zone, each with its own progress bar.
+function UnlockProgress({
+  progress,
+  target,
+}: {
+  progress: Progress;
+  target: { species: number; vocab: number; wins: number };
+}) {
+  const rows = [
+    { label: "图鉴收集", cur: progress.speciesCollected, max: target.species, unit: "种" },
+    { label: "宠物词汇量", cur: progress.bestVocab, max: target.vocab, unit: "词" },
+    { label: "前线胜场", cur: progress.battlesWon, max: target.wins, unit: "胜" },
+  ];
+  return (
+    <div className="mt-2 grid gap-1.5">
+      {rows.map((r) => {
+        const done = r.cur >= r.max;
+        const pct = Math.min(100, (r.cur / Math.max(1, r.max)) * 100);
+        return (
+          <div key={r.label} className="flex items-center gap-2 text-sm">
+            <span className="w-20 shrink-0 font-semibold">{r.label}</span>
+            <span
+              className="h-2.5 flex-1 overflow-hidden rounded-full bg-[var(--border)]"
+              role="img"
+              aria-label={`${r.label} ${r.cur}/${r.max} ${r.unit}`}
+            >
+              <span
+                className="block h-full rounded-full transition-all"
+                style={{ width: `${pct}%`, background: done ? "var(--mint)" : "var(--accent)" }}
+              />
+            </span>
+            <span className={`w-16 shrink-0 text-right font-semibold ${done ? "text-[var(--mint)]" : "text-[var(--dim)]"}`}>
+              {r.cur}/{r.max} {r.unit}
+              {done ? " ✓" : ""}
+            </span>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1448,7 +1713,7 @@ function PlayButton({
       </button>
       <p className="text-xs text-[var(--dim)]">
         已播放 {plays} 次 · {freeLeft > 0 ? `还有 ${freeLeft} 次不扣伤害` : "再听将降低本题伤害"}
-        {playbackRate > 1 && ` · 危险区语速 ×${playbackRate.toFixed(2)}`}
+        {playbackRate > 1 && ` · 本区语速 ×${playbackRate.toFixed(2)}`}
       </p>
     </div>
   );
@@ -1548,7 +1813,7 @@ function DialogueBody(props: {
     <div>
       {props.hideScene && props.qPhase === "ask" ? (
         <p className="mb-2 text-sm font-semibold text-[var(--coral)]">
-          高危区：场景提示已关闭，靠英文判断对方在说什么
+          高等级区域：场景提示已关闭，靠英文判断对方在说什么
         </p>
       ) : (
         <p className="mb-2 text-sm text-[var(--dim)]">{q.sceneZh}</p>

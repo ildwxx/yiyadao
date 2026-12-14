@@ -72,7 +72,16 @@ export function isSuppressed(wornStage: number | null, wordCount: number): boole
   return wornStage !== null && wornStage < speechStage(wordCount).index;
 }
 
-export type SpeechContext = "cheer" | "praise" | "comfort" | "victory" | "defeat" | "idle" | "greeting";
+export type SpeechContext =
+  | "cheer"
+  | "praise"
+  | "comfort"
+  | "victory"
+  | "defeat"
+  | "idle"
+  | "greeting"
+  | "crushCheer" // strutting back into a zone it now outclasses
+  | "crush"; // proud lines while crushing old ground
 
 // Lines the pet *wants* to say. Whether it can actually say them depends
 // entirely on the vocabulary the player has given it.
@@ -108,6 +117,17 @@ export const SPEECH_LINES: Record<SpeechContext, string[]> = {
     "Nice weather today!",
   ],
   greeting: ["Hello! Nice to meet you!"],
+  crushCheer: [
+    "I'm back! This is my place now!",
+    "Easy! Watch me!",
+    "No problem. I know this place!",
+  ],
+  crush: [
+    "Too easy!",
+    "Ha! I win again!",
+    "I'm strong now!",
+    "See? I can do it!",
+  ],
 };
 
 export function pickLine(context: SpeechContext, seed: number): string {

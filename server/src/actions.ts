@@ -178,34 +178,72 @@ function effectiveStats(
   return out;
 }
 
-// Adaptive danger: the stronger the lead pet (level, stats, vocabulary),
-// the stronger the wild enemies, the harder the questions (client-side)
-// and the better the rewards — getting stronger unlocks harder content
-// instead of making the same content trivial. Mirrors the client's
-// computeDanger in game.ts.
-const DANGER_THRESHOLDS = [80, 120, 170, 230];
-function dangerPower(
-  ind: Individual,
-  level: number,
-  variant: number,
-  vocabCount: number,
-): number {
-  const eff = effectiveStats(ind, level, variant);
-  return Math.round(
-    (level - 1) * 6 +
-      eff.atk * 1.2 +
-      eff.def * 1.5 +
-      eff.spd +
-      eff.cha * 0.5 +
-      eff.hp / 8 +
-      Math.min(vocabCount, 100) * 0.35 +
-      variant * 8,
-  );
+// Danger zones D->S are picked by the player, never auto-raised by a
+// stronger pet: strength buys choice (crush old ground or climb for
+// better rewards), and new zones unlock behind progress — collection
+// size, best pet vocabulary, or lifetime wins, whichever comes first.
+// Mirrors ZONES in the client's game.ts.
+interface ZoneDef {
+  rewardMult: number;
+  enemyLevel: [number, number];
+  hpScale: number; // battle HP as a share of the wild pet's stat HP
+  atkScale: number;
+  rarityWeights: Record<Rarity, number>;
+  altChance: number;
+  shinyChance: number;
+  unlock: { species: number; vocab: number; wins: number } | null;
 }
-function dangerTierOf(power: number): number {
+const ZONES: ZoneDef[] = [
+  { rewardMult: 0.8, enemyLevel: [1, 2], hpScale: 0.45, atkScale: 0.7,
+    rarityWeights: { common: 78, rare: 20, epic: 2, legendary: 0 },
+    altChance: 0.04, shinyChance: 0.005, unlock: null },
+  { rewardMult: 1, enemyLevel: [3, 4], hpScale: 0.6, atkScale: 0.85,
+    rarityWeights: { common: 55, rare: 35, epic: 9, legendary: 1 },
+    altChance: 0.08, shinyChance: 0.01, unlock: { species: 2, vocab: 10, wins: 2 } },
+  { rewardMult: 1.3, enemyLevel: [5, 7], hpScale: 0.72, atkScale: 1,
+    rarityWeights: { common: 32, rare: 38, epic: 24, legendary: 6 },
+    altChance: 0.12, shinyChance: 0.02, unlock: { species: 5, vocab: 30, wins: 8 } },
+  { rewardMult: 1.6, enemyLevel: [7, 9], hpScale: 0.85, atkScale: 1.1,
+    rarityWeights: { common: 16, rare: 34, epic: 34, legendary: 16 },
+    altChance: 0.16, shinyChance: 0.03, unlock: { species: 8, vocab: 60, wins: 18 } },
+  { rewardMult: 2, enemyLevel: [9, 12], hpScale: 1, atkScale: 1.2,
+    rarityWeights: { common: 6, rare: 24, epic: 40, legendary: 30 },
+    altChance: 0.2, shinyChance: 0.045, unlock: { species: 12, vocab: 100, wins: 35 } },
+];
+
+function zoneDef(tier: number): ZoneDef {
+  return ZONES[Math.max(0, Math.min(4, tier))] ?? ZONES[0]!;
+}
+
+interface Progress {
+  speciesCollected: number;
+  bestVocab: number;
+  battlesWon: number;
+}
+
+function zoneUnlocked(tier: number, p: Progress): boolean {
+  const u = zoneDef(tier).unlock;
+  if (!u) return true;
+  return p.speciesCollected >= u.species || p.bestVocab >= u.vocab || p.battlesWon >= u.wins;
+}
+
+function highestUnlockedTier(p: Progress): number {
   let tier = 0;
-  for (const t of DANGER_THRESHOLDS) if (power >= t) tier++;
-  return tier; // 0..4
+  for (let t = 0; t < ZONES.length; t++) if (zoneUnlocked(t, p)) tier = t;
+  return tier;
+}
+
+async function loadProgress(ctx: Ctx, player: PlayerRow): Promise<Progress> {
+  const db = ctx.db<typeof schema>();
+  const coll = await db.select().from(schema.collection);
+  const wordRows = await db.select().from(schema.petWords);
+  const perPet = new Map<number, number>();
+  for (const r of wordRows) perPet.set(r.petId, (perPet.get(r.petId) ?? 0) + 1);
+  return {
+    speciesCollected: new Set(coll.map((c) => c.speciesId)).size,
+    bestVocab: Math.max(0, ...perPet.values()),
+    battlesWon: player.battlesWon,
+  };
 }
 
 // A learned word the pet hasn't met for this long goes 生疏 (stale): it
@@ -440,6 +478,8 @@ const playerObj = z.object({
   pitySpecies: z.number(),
   pityAlt: z.number(),
   pityShiny: z.number(),
+  battlesWon: z.number(),
+  battlesPlayed: z.number(),
   canClaimDaily: z.boolean(),
 });
 
@@ -462,6 +502,8 @@ function toPlayer(p: PlayerRow) {
     pitySpecies: p.pitySpecies,
     pityAlt: p.pityAlt,
     pityShiny: p.pityShiny,
+    battlesWon: p.battlesWon,
+    battlesPlayed: p.battlesPlayed,
     canClaimDaily: p.lastDaily !== todayShanghai(),
   };
 }
@@ -863,10 +905,9 @@ export const Actions = {
 
   finishBattle: defineAction({
     description:
-      "Settles a finished battle: grants stardust/feed (plus possible egg, ball and snack drops) computed server-side from mode, difficulty, the lead pet's adaptive danger tier and result, records wrong questions into the review pool, removes mastered ones, teaches the lead pet the English typed correctly, and renews the freshness of known words met in correctly answered choice questions (hint-skill questions are excluded by the client).",
+      "Settles a finished battle in the zone the player chose: grants stardust/feed (plus possible egg, ball and snack drops) scaled by that zone, records wrong questions into the review pool, removes mastered ones, teaches the lead pet the English typed correctly, renews freshness of known words met in correctly answered choice questions (hint-skill questions excluded by the client), counts frontier wins toward zone unlocks and reports any newly unlocked zone.",
     request: z.object({
       mode: z.enum(["listening", "speed", "dialogue", "review"]),
-      difficulty: z.enum(["easy", "normal", "hard"]),
       won: z.boolean(),
       correctCount: z.number().int().min(0).max(12),
       wrong: z.array(z.object({ id: z.string().min(1).max(40), mode: z.string().min(1).max(20) })).max(12),
@@ -875,7 +916,7 @@ export const Actions = {
       learnedPhrases: z.array(z.string().min(1).max(80)).max(12).optional(),
       exposedPhrases: z.array(z.string().min(1).max(160)).max(12).optional(),
       enemySpeciesId: z.string().max(40).optional(),
-      dangerTier: z.number().int().min(0).max(4).optional(),
+      zoneTier: z.number().int().min(0).max(4).optional(),
     }),
     response: z.object({
       rewards: z.object({
@@ -888,52 +929,48 @@ export const Actions = {
       player: playerObj,
       newWords: z.array(z.string()),
       revivedWords: z.array(z.string()),
-      dangerTier: z.number(),
+      zoneTier: z.number(),
+      frontierWin: z.boolean(),
+      unlockedZone: z.number().nullable(),
     }),
     handler: async (ctx, args) => {
       const db = ctx.db<typeof schema>();
       const player = await ensurePlayer(ctx);
-      // Adaptive danger tier from the lead pet's real strength; the
-      // client-sent tier is only a fallback for when the lead was
-      // released in a same-species comparison before settling.
-      let dangerTier = args.dangerTier ?? 0;
+      // The zone was the player's choice; rewards only ever pay out at
+      // a zone their progress has actually unlocked.
+      const progressBefore = await loadProgress(ctx, player);
+      const highestBefore = highestUnlockedTier(progressBefore);
+      const zoneTier = Math.max(0, Math.min(args.zoneTier ?? 0, highestBefore));
+      const zone = zoneDef(zoneTier);
       let leadRow: PetRow | undefined;
       if (args.leadPetId) {
         const leadRows = await db.select().from(schema.pets).where(eq(schema.pets.id, args.leadPetId));
         leadRow = leadRows[0];
-        if (leadRow) {
-          const vocab = await db
-            .select()
-            .from(schema.petWords)
-            .where(eq(schema.petWords.petId, leadRow.id));
-          dangerTier = dangerTierOf(
-            dangerPower(rowIndividual(leadRow), leadRow.level, leadRow.variant, vocab.length),
-          );
-        }
       }
-      const rewardMult = 1 + dangerTier * 0.25;
-      const diffBonus = args.difficulty === "hard" ? 20 : args.difficulty === "normal" ? 8 : 0;
+      // Only wins at the frontier (the highest unlocked zone) count
+      // toward unlocking the next zone — crushing old ground is for
+      // fun and basic materials, it cannot farm new content open.
+      const frontierWin = args.won && zoneTier >= highestBefore;
       let stardust: number;
       let feedAmt: number;
       if (args.mode === "review") {
         stardust = 6 + args.masteredIds.length * 4;
         feedAmt = args.masteredIds.length > 0 ? 1 : 0;
       } else if (args.won) {
-        stardust = 40 + diffBonus + args.correctCount * 2;
-        feedAmt = (args.difficulty === "hard" ? 3 : 2) + Math.floor(dangerTier / 2);
+        stardust = Math.round((40 + args.correctCount * 2) * zone.rewardMult);
+        feedAmt = 2 + Math.floor(zoneTier / 2);
       } else {
-        stardust = 10 + args.correctCount * 2;
+        stardust = Math.round((10 + args.correctCount * 2) * zone.rewardMult);
         feedAmt = 1;
       }
-      stardust = Math.round(stardust * rewardMult);
       const eggDropped =
-        args.won && args.mode !== "review" && Math.random() < 0.25 + dangerTier * 0.03;
+        args.won && args.mode !== "review" && Math.random() < 0.18 + zoneTier * 0.05;
       const ballDropped =
-        args.won && args.mode !== "review" && Math.random() < 0.35 + dangerTier * 0.03;
+        args.won && args.mode !== "review" && Math.random() < 0.3 + zoneTier * 0.04;
       // Winning sometimes shakes loose a snack — often one the wild pet
       // itself loved carrying around.
       let snackDropped: string | null = null;
-      if (args.won && args.mode !== "review" && Math.random() < 0.45 + dangerTier * 0.04) {
+      if (args.won && args.mode !== "review" && Math.random() < 0.4 + zoneTier * 0.05) {
         const enemyMeta = args.enemySpeciesId
           ? SPECIES_META[args.enemySpeciesId as SpeciesId]
           : undefined;
@@ -948,6 +985,8 @@ export const Actions = {
           feed: player.feed + feedAmt,
           eggs: player.eggs + (eggDropped ? 1 : 0),
           balls: player.balls + (ballDropped ? 1 : 0),
+          battlesPlayed: player.battlesPlayed + 1,
+          battlesWon: player.battlesWon + (frontierWin ? 1 : 0),
         })
         .where(eq(schema.playerState.id, 1))
         .returning();
@@ -988,22 +1027,28 @@ export const Actions = {
         }
         if (args.won) await grantGrowth(ctx, leadRow, 0, 1);
       }
+      // Did this battle open a new zone? (frontier win, new words, or a
+      // capture just before settling can all tip progress over.)
+      const progressAfter = await loadProgress(ctx, updated);
+      const highestAfter = highestUnlockedTier(progressAfter);
       ctx.invalidateQueries();
       return {
         rewards: { stardust, feed: feedAmt, eggDropped, ballDropped, snackDropped },
         player: toPlayer(updated),
         newWords,
         revivedWords,
-        dangerTier,
+        zoneTier,
+        frontierWin,
+        unlockedZone: highestAfter > highestBefore ? highestAfter : null,
       };
     },
   }),
 
   startEncounter: defineAction({
     description:
-      "Rolls the wild pet for a battle server-side: species weighted by difficulty and the lead pet's adaptive danger tier (stronger lead = rarer, higher-level, more alt/shiny wild pets), a variant roll, level, and a full individual roll (stats inside the species ranges, personality, favorite snack) stored for capture. Returns only what the player can see plus its battle numbers and the danger tier.",
+      "Rolls the wild pet for a battle in the zone the player chose (validated against their unlock progress): species pool, variant odds and level all come from that zone — low zones hold common pets, high zones hold epic/legendary and more alt/shiny. Stores the full individual roll for capture and returns what the player can see plus its battle numbers.",
     request: z.object({
-      difficulty: z.enum(["easy", "normal", "hard"]),
+      zoneTier: z.number().int().min(0).max(4),
       leadPetId: z.number().int().positive().optional(),
     }),
     response: z.object({
@@ -1015,38 +1060,18 @@ export const Actions = {
       maxHp: z.number(),
       atk: z.number(),
       def: z.number(),
-      dangerTier: z.number(),
-      dangerPower: z.number(),
+      zoneTier: z.number(),
     }),
     handler: async (ctx, args) => {
       const db = ctx.db<typeof schema>();
-      await ensurePlayer(ctx);
-      // Adaptive danger from the lead pet: level, stats and vocabulary.
-      let power = 0;
-      if (args.leadPetId) {
-        const leadRows = await db.select().from(schema.pets).where(eq(schema.pets.id, args.leadPetId));
-        const lead = leadRows[0];
-        if (lead) {
-          const vocab = await db
-            .select()
-            .from(schema.petWords)
-            .where(eq(schema.petWords.petId, lead.id));
-          power = dangerPower(rowIndividual(lead), lead.level, lead.variant, vocab.length);
-        }
+      const player = await ensurePlayer(ctx);
+      const progress = await loadProgress(ctx, player);
+      if (!zoneUnlocked(args.zoneTier, progress)) {
+        throw new Error("这个区域还没解锁，先在已解锁的区域积累进度");
       }
-      const tier = dangerTierOf(power);
-      const baseWeights: Record<string, Record<Rarity, number>> = {
-        easy: { common: 70, rare: 25, epic: 4, legendary: 1 },
-        normal: { common: 50, rare: 35, epic: 12, legendary: 3 },
-        hard: { common: 30, rare: 40, epic: 22, legendary: 8 },
-      };
-      const bw = baseWeights[args.difficulty] ?? baseWeights.normal;
-      const w: Record<Rarity, number> = {
-        common: Math.max(15, (bw?.common ?? 50) - tier * 6),
-        rare: (bw?.rare ?? 35) + tier,
-        epic: (bw?.epic ?? 12) + tier * 3,
-        legendary: (bw?.legendary ?? 3) + tier * 2,
-      };
+      const tier = args.zoneTier;
+      const zone = zoneDef(tier);
+      const w = zone.rarityWeights;
       const totalWeight = w.common + w.rare + w.epic + w.legendary;
       let roll = Math.random() * totalWeight;
       let rarity: Rarity = "common";
@@ -1062,14 +1087,10 @@ export const Actions = {
       );
       const speciesId = pick(pool);
       // Wild variant roll: mostly normal, alt uncommon, shiny a real
-      // event — all likelier in higher danger tiers.
+      // event — all likelier in higher zones.
       const vr = Math.random();
-      const shinyChance = (args.difficulty === "hard" ? 0.03 : 0.02) + tier * 0.008;
-      const altChance = 0.08 + tier * 0.02;
-      const variant = vr < shinyChance ? 2 : vr < shinyChance + altChance ? 1 : 0;
-      const levelRange =
-        args.difficulty === "hard" ? [5, 6] : args.difficulty === "normal" ? [3, 4] : [1, 2];
-      const level = randInt(levelRange[0] ?? 1, levelRange[1] ?? 2) + tier * 2;
+      const variant = vr < zone.shinyChance ? 2 : vr < zone.shinyChance + zone.altChance ? 1 : 0;
+      const level = randInt(zone.enemyLevel[0], zone.enemyLevel[1]);
       const ind = rollIndividual(speciesId);
       const [enc] = await db
         .insert(schema.wildEncounters)
@@ -1077,7 +1098,7 @@ export const Actions = {
           speciesId,
           variant,
           level,
-          difficulty: args.difficulty,
+          difficulty: tier >= 3 ? "hard" : tier >= 1 ? "normal" : "easy",
           personality: ind.personality,
           statHp: ind.stats.hp,
           statAtk: ind.stats.atk,
@@ -1090,29 +1111,23 @@ export const Actions = {
         .returning();
       if (!enc) throw new Error("startEncounter: insert returned no rows");
       const eff = effectiveStats(ind, level, variant);
-      // Battle HP is scaled well below the pet's stat HP: a battle is 10
-      // questions and one correct answer deals roughly attack x quality
-      // (about 10-14 for an early pet), so full stat HP (120-150) could
-      // not be emptied even answering 8-10 correctly. At these scales a
-      // normal fight KOs in about 7 solid answers; running out of
+      // Battle HP is scaled below the pet's stat HP: a battle is 10
+      // questions and one correct answer deals roughly attack x quality,
+      // so full stat HP could not be emptied even answering 8-10
+      // correctly. Higher zones scale closer to full HP; running out of
       // questions falls back to a remaining-HP decision client-side.
-      const hpScale =
-        (args.difficulty === "hard" ? 0.78 : args.difficulty === "normal" ? 0.6 : 0.45) *
-        (1 + tier * 0.1);
-      const atkScale =
-        (args.difficulty === "hard" ? 1 : args.difficulty === "normal" ? 0.85 : 0.7) *
-        (1 + tier * 0.07);
+      // Crushing a low zone multiplies damage client-side, so old ground
+      // still falls in a hit or two.
       return {
         encounterId: enc.id,
         speciesId,
         rarity,
         variant,
         level,
-        maxHp: Math.round(eff.hp * hpScale),
-        atk: Math.round(eff.atk * atkScale),
+        maxHp: Math.round(eff.hp * zone.hpScale),
+        atk: Math.round(eff.atk * zone.atkScale),
         def: eff.def,
-        dangerTier: tier,
-        dangerPower: power,
+        zoneTier: tier,
       };
     },
   }),
